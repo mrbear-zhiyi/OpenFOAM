@@ -1,0 +1,650 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+  =========                 |
+  \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox
+   \\    /   O peration     | Website:  https://openfoam.org
+    \\  /    A nd           | Version:  13
+     \\/     M anipulation  |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    format      ascii;
+    class       dictionary;
+    object      controlDict;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+application     buoyantReactingFoam;
+startFrom       startTime;
+startTime       0;
+stopAt          endTime;
+endTime         300;
+adjustTimeStep  no;
+deltaT          0.1;
+writeControl    timeStep;
+writeInterval   10;
+purgeWrite      0;
+writeFormat     ascii;
+writePrecision  6;
+writeCompression off;
+timeFormat      general;
+timePrecision   0;
+runTimeModifiable true;
+
+thermophysicalTransport
+{
+    type            RAS;
+    model           eddyDiffusivity;
+    eddyDiffusivityCoeffs
+    {
+        Prt         0.85;
+        Pr          0.705;
+    }
+}
+
+// ============================================================ //
+functions
+{
+    multiComponentTransport
+    {
+        type            coded;
+        libs            ("libutilityFunctionObjects.so");
+        enabled         true;
+        writeControl    timeStep;
+        writeInterval   1;
+        name            multiComponentSolver;
+
+        codeInclude
+        #{
+            #include "fvMesh.H"
+            #include "volFields.H"
+            #include "surfaceFields.H"
+            #include "fvc.H"
+            #include "fvm.H"
+            #include "fvMatrices.H"
+            #include "Time.H"
+            #include "uniformDimensionedFields.H"
+            #include "rhoThermo.H"
+            #include <cmath>
+            #include <exception>
+            #include <fstream>
+        #};
+
+        codeOptions #{-I$(LIB_SRC)/finiteVolume/lnInclude -I$(LIB_SRC)/meshTools/lnInclude -I$(LIB_SRC)/OpenFOAM/lnInclude -I$(LIB_SRC)/thermophysicalModels/basic/lnInclude -I$(LIB_SRC)/physicalProperties/lnInclude#};
+        codeLibs #{-lfiniteVolume -lmeshTools -lOpenFOAM -lfluidThermophysicalModels -lphysicalProperties#};
+
+        // ==================== MODULE 0: Initialization ==================== //
+        codeRead
+        #{
+            Info<< "====================== PHEBUS FPT-1 SOLVER LOADED ======================" << endl;
+            Info<< "NOTICE 1: INITIAL PRESSURE = 0.185 MPa (185 kPa)" << endl;
+            Info<< "NOTICE 2: Yaerosol boundary = 0.0 (ALL boundaries) - DEPOSITION" << endl;
+            Info<< "NOTICE 3: Yvapour boundary = 0.0 (ALL boundaries) - ALLOW CONSUMPTION" << endl;
+            Info<< "NOTICE 4: CONDENSATION MODEL: fvOptions COUPLED SOURCE TERM" << endl;
+            Info<< "NOTICE 5: Species name in physicalProperties MUST be 'vapour' (not Yvapour)" << endl;
+            Info<< "NOTICE 6: AEROSOL MODULES TEMPORARILY DISABLED (Reserved for later)" << endl;
+        #};
+
+        // ==================== MODULE 1-4: Main Execution Logic ==================== //
+        codeExecute
+        #{
+            const fvMesh& mesh = refCast<const fvMesh>(obr_);
+            const Time& runTime = obr_.time();
+            int timePrec;
+            runTime.controlDict().lookup("timePrecision") >> timePrec;
+
+            // ============================================================ //
+            // MODULE 1.0: Time Scaling Parameters (AUTO-GENERATED)
+            // ============================================================ //
+            const scalar timeScaleFactor = 43000.0 / 2000.0;
+            const scalar expInjStart = 565.2;
+            const scalar expInjEnd   = 25000.0;
+            const scalar preHeatingEndTime_scaled = expInjStart / timeScaleFactor;
+            const scalar injectionEndTime_scaled  = expInjEnd / timeScaleFactor;
+            const scalar depositionEndTime_scaled = 43000.0 / timeScaleFactor;
+            const scalar simTime = runTime.value();
+            const scalar expTime = simTime * timeScaleFactor;
+            const bool preHeatingPhase = (simTime <= preHeatingEndTime_scaled);
+            const bool injectionPhase  = (simTime > preHeatingEndTime_scaled && simTime <= injectionEndTime_scaled);
+            const bool depositionPhase = (simTime > injectionEndTime_scaled && simTime <= depositionEndTime_scaled);
+
+            const scalar RHO_VAP_MIN = 0.15;
+            const scalar RHO_VAP_MAX = 2.5;
+
+            // ============================================================ //
+            // MODULE 1.1: Static Variables for CSV Output & Diagnostics
+            // ============================================================ //
+            static bool avgHeaderWritten = false;
+            static bool injHeaderWritten = false;
+            static bool wcHeaderWritten = false;
+            static bool aerosolHeaderWritten = false;
+
+            static scalar validation_vapourMassTotal = 0.0;
+            static scalar validation_condensedRate = 0.0;
+            static scalar validation_cumulativeCondensed = 0.0;
+            static scalar validation_vapourMassFraction = 0.0;
+            static scalar validation_wc_avgRho = 0.0;
+            static scalar wcCondensateMassFlow = 0.0;
+
+            static scalar cumulativeCondensedMass = 0.0;
+            static scalar prevSimTime_cond = -1.0;
+            static scalar prevCondensationFlowRate = 0.0;
+
+            static scalar validation_injectedVapourMass = 0.0;
+            static scalar validation_injectionRate = 0.0;
+
+            static scalar M_vap_initial = -1.0;
+            static scalar M_total_initial = -1.0;
+            static scalar cumulative_injected = 0.0;
+            static scalar cumulative_condensed = 0.0;
+
+            Info<< "====================== SIMULATION STATUS ======================" << endl;
+            Info<< "[State]   Sim Time: " << simTime << "s | Exp Time: " << expTime << "s | Scale: " << timeScaleFactor << "x" << endl;
+            Info<< "[State]   Phase: " << (preHeatingPhase ? "Pre-heating" : (injectionPhase ? "Injection" : (depositionPhase ? "Deposition" : "Post-experiment"))) << endl;
+
+            // ============================================================ //
+            // MODULE 2.0: Basic Physical Constants
+            // ============================================================ //
+            dimensionedScalar initYvapour("initYvapour", dimless, 0.59);
+            dimensionedScalar initYaerosol("initYaerosol", dimless, 0.001);
+            dimensionedScalar initAerosolCMD("initAerosolCMD", dimLength, 0.35e-6);
+            dimensionedScalar zeroDimlessPerTime("zero", dimless/dimTime, 0.0);
+            dimensionedScalar zeroMassVolTime("zeroMassVolTime", dimMass/dimVolume/dimTime, 0.0);
+            dimensionedScalar zeroPressure("zero", dimPressure, 0.0);
+            dimensionedScalar zeroDimless("zero", dimless, 0.0);
+            dimensionedScalar minTemp("minTemp", dimTemperature, 347);
+            dimensionedScalar maxTemp("maxTemp", dimTemperature, 383.15);
+            dimensionedScalar minPSat("minPSat", dimPressure, 1000.0);
+            dimensionedScalar minAerosolDp("minAerosolDp", dimLength, 0.1e-6);
+            const scalar aerosolSolubility = 0.1;
+            const scalar M_v = 0.018015;
+            const scalar M_air = 0.02897;
+            const scalar GLOBAL_MIN_RHO = 1.1;
+
+            // ============================================================ //
+            // MODULE 3.0: Field Creation (Lazy Initialization)
+            // ============================================================ //
+
+            // 3.1 ~ 3.15: 保留所有辅助场和气溶胶字段的创建 (为稍后启用气溶胶做准备)取消Yvapour场的创建与主求解器不互通
+            if (!mesh.foundObject<volScalarField>("Yaerosol")) {
+                volScalarField* ptr = new volScalarField(IOobject("Yaerosol", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, initYaerosol);
+                forAll(mesh.boundaryMesh(), patchi) ptr->boundaryFieldRef()[patchi] == 0.0;
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("condensationRate")) {
+                volScalarField* ptr = new volScalarField(IOobject("condensationRate", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, zeroMassVolTime);
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("agglomerationRate")) {
+                volScalarField* ptr = new volScalarField(IOobject("agglomerationRate", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, zeroDimlessPerTime);
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("depositionRate")) {
+                volScalarField* ptr = new volScalarField(IOobject("depositionRate", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, zeroDimlessPerTime);
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("Kt")) {
+                volScalarField* ptr = new volScalarField(IOobject("Kt", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, dimensionedScalar("zero", dimArea/dimTime, 1e-9));
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("DT")) {
+                volScalarField* ptr = new volScalarField(IOobject("DT", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, dimensionedScalar("zero", dimArea/dimTime, 1e-8));
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("pSat")) {
+                volScalarField* ptr = new volScalarField(IOobject("pSat", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, zeroPressure);
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("RH")) {
+                volScalarField* ptr = new volScalarField(IOobject("RH", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, zeroDimless);
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("aerosolDiameter")) {
+                volScalarField* ptr = new volScalarField(IOobject("aerosolDiameter", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, initAerosolCMD);
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volVectorField>("vs")) {
+                volVectorField* ptr = new volVectorField(IOobject("vs", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, dimensionedVector("zero", dimVelocity, vector::zero));
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("Dt")) {
+                volScalarField* ptr = new volScalarField(IOobject("Dt", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, dimensionedScalar("zero", dimArea/dimTime, 0.0));
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("vapourSource")) {
+                volScalarField* ptr = new volScalarField(IOobject("vapourSource", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, zeroMassVolTime);
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volScalarField>("aerosolSource")) {
+                volScalarField* ptr = new volScalarField(IOobject("aerosolSource", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, zeroMassVolTime);
+                mesh.objectRegistry::store(ptr);
+            }
+            if (!mesh.foundObject<volVectorField>("rhoU")) {
+                volVectorField* ptr = new volVectorField(IOobject("rhoU", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE), mesh, dimensionedVector("zero", dimMass/dimArea/dimTime, vector::zero));
+                mesh.objectRegistry::store(ptr);
+            }
+
+            if (!mesh.foundObject<volScalarField>("rhoVapour")) {
+                volScalarField* ptr = new volScalarField(
+                    IOobject("rhoVapour", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::READ_IF_PRESENT, IOobject::AUTO_WRITE),
+                    mesh, dimensionedScalar("zero", dimMass/dimVolume, 0.0)
+                );
+                if (mesh.foundObject<volScalarField>("rho") && mesh.foundObject<volScalarField>("vapour")) {
+                    const volScalarField& rho = mesh.lookupObject<volScalarField>("rho");
+                    const volScalarField& Yv = mesh.lookupObject<volScalarField>("vapour");
+                    forAll(*ptr, celli) (*ptr)[celli] = rho[celli] * Yv[celli];
+                }
+                mesh.objectRegistry::store(ptr);
+            }
+
+            volScalarField& rhoVapour = mesh.lookupObjectRef<volScalarField>("rhoVapour");
+
+                        // ============================================================ //
+            // MODULE 4.0: Physics Field Update
+            // ============================================================ //
+            bool allFieldsReady = mesh.foundObject<volScalarField>("rho") &&
+                mesh.foundObject<volScalarField>("T") && mesh.foundObject<volScalarField>("p") &&
+                mesh.foundObject<volVectorField>("U") && mesh.foundObject<volScalarField>("nut") &&
+                mesh.foundObject<surfaceScalarField>("phi") && mesh.foundObject<volScalarField>("vapour") &&
+                mesh.foundObject<volScalarField>("Yaerosol") && mesh.foundObject<volScalarField>("pSat") &&
+                mesh.foundObject<volScalarField>("RH") && mesh.foundObject<volScalarField>("aerosolDiameter") &&
+                mesh.foundObject<volVectorField>("vs") && mesh.foundObject<volScalarField>("Dt") &&
+                mesh.foundObject<volScalarField>("agglomerationRate") && mesh.foundObject<volScalarField>("depositionRate") &&
+                mesh.foundObject<volScalarField>("Kt") && mesh.foundObject<volScalarField>("DT") &&
+                mesh.foundObject<volScalarField>("vapourSource") && mesh.foundObject<volScalarField>("aerosolSource");
+
+            if (allFieldsReady)
+            {
+                const volScalarField& rho = mesh.lookupObject<volScalarField>("rho");
+                const volScalarField& nut = mesh.lookupObject<volScalarField>("nut");
+                const surfaceScalarField& phi = mesh.lookupObject<surfaceScalarField>("phi");
+                volScalarField& T = mesh.lookupObjectRef<volScalarField>("T");
+                volScalarField& Yvapour = mesh.lookupObjectRef<volScalarField>("vapour");
+                volScalarField& Yaerosol = mesh.lookupObjectRef<volScalarField>("Yaerosol");
+                volScalarField& pSat = mesh.lookupObjectRef<volScalarField>("pSat");
+                volScalarField& RH = mesh.lookupObjectRef<volScalarField>("RH");
+                volScalarField& aerosolDiameter = mesh.lookupObjectRef<volScalarField>("aerosolDiameter");
+                volScalarField& condensationRate = mesh.lookupObjectRef<volScalarField>("condensationRate");
+                volVectorField& vs = mesh.lookupObjectRef<volVectorField>("vs");
+                volScalarField& Dt = mesh.lookupObjectRef<volScalarField>("Dt");
+                volScalarField& agglomerationRate = mesh.lookupObjectRef<volScalarField>("agglomerationRate");
+                volScalarField& depositionRate = mesh.lookupObjectRef<volScalarField>("depositionRate");
+                volScalarField& Kt = mesh.lookupObjectRef<volScalarField>("Kt");
+                volScalarField& DT = mesh.lookupObjectRef<volScalarField>("DT");
+                volScalarField& vapourSource = mesh.lookupObjectRef<volScalarField>("vapourSource");
+                volScalarField& aerosolSource = mesh.lookupObjectRef<volScalarField>("aerosolSource");
+                const volScalarField& p_total = mesh.lookupObject<volScalarField>("p");
+
+                volScalarField& rhoRef = mesh.lookupObjectRef<volScalarField>("rho");
+                volVectorField& rhoU = mesh.lookupObjectRef<volVectorField>("rhoU");
+                bool hasVelocityField = mesh.foundObject<volVectorField>("U");
+                volVectorField* UPtr = hasVelocityField ? &mesh.lookupObjectRef<volVectorField>("U") : nullptr;
+                const scalar dt = runTime.deltaT().value();
+
+                // --------------------------------------------------------
+                // MODULE 4.1 ~ 4.5: 保持不变 (温度钳位, 饱和蒸汽压, 相对湿度, 诊断)
+                // --------------------------------------------------------
+                volScalarField T_safe = min(max(T, minTemp), maxTemp);
+                dimensionedScalar T0("T0", dimTemperature, 273.15);
+                dimensionedScalar C_antoine("C_antoine", dimless, 243.5);
+                dimensionedScalar p_ref("p_ref", dimPressure, 611.2);
+                volScalarField T_C = (T_safe - T0) / dimensionedScalar("oneK", dimTemperature, 1.0);
+                T_C.dimensions().reset(dimless);
+                volScalarField denom = max(T_C + C_antoine, dimensionedScalar("minDenom", dimless, 0.1));
+                forAll(pSat, celli) {
+                    scalar exponent = 17.67 * T_C[celli] / denom[celli];
+                    exponent = max(min(exponent, 50.0), -50.0);
+                    pSat[celli] = p_ref.value() * exp(exponent);
+                    pSat[celli] = max(pSat[celli], minPSat.value());
+                }
+                pSat.dimensions().reset(dimPressure);
+
+                forAll(RH, celli) {
+                    scalar Y_v = max(min(Yvapour[celli], 0.999), 0.001);
+                    scalar x_v = (Y_v / M_v) / max((Y_v / M_v) + ((1.0 - Y_v) / M_air), 1e-12);
+                    RH[celli] = (x_v * p_total[celli]) / pSat[celli];
+                }
+                RH.dimensions().reset(dimless);
+
+                scalar avgRH = gAverage(RH);
+                scalar avgP = gAverage(p_total);
+                scalar avgT = gAverage(T);
+                Info<< "[RH] avg=" << avgRH*100 << "% | [P] avg=" << avgP/1e6 << " MPa | [T] avg=" << avgT << " K" << endl;
+
+                static scalar vapourMass_beforePhysics = -1.0;
+                if (simTime < 1e-6) vapourMass_beforePhysics = 0.0;
+                scalar tempMass = 0.0;
+                forAll(rho, celli) tempMass += rho[celli] * Yvapour[celli] * mesh.V()[celli];
+                reduce(tempMass, sumOp<scalar>());
+                vapourMass_beforePhysics = tempMass;
+
+                                // ============================================================ //
+                // MODULE 4.6: Condensation Model (基于过饱和度与温度梯度的全局判断)
+                // ============================================================ //
+                const scalar maxSourceCFL_cond = 0.5;
+                const scalar maxCondensationRate = 1.5;
+                const scalar R_v = 461.5;
+                const scalar rhoUpdateRelax = 1;
+
+                volVectorField gradT = fvc::grad(T);
+
+                condensationRate = zeroMassVolTime;
+                scalar condensateMassFlow_wc = 0.0;
+                label condActiveCells = 0;
+
+                forAll(condensationRate, celli) {
+                    scalar T_cell = max(T[celli], 273.15);
+                    scalar Y_v = max(min(Yvapour[celli], 0.999), 0.001);
+                    scalar x_v = (Y_v / M_v) / max((Y_v / M_v) + ((1.0 - Y_v) / M_air), 1e-12);
+                    scalar p_v = x_v * p_total[celli];
+
+                    scalar T_C_loc = T_cell - 273.15;
+                    scalar p_sat_loc = max(611.2 * exp(max(min(17.67 * T_C_loc / max(T_C_loc + 243.5, 0.1), 50.0), -50.0)), 1000.0);
+
+                    scalar RH_local = p_v / p_sat_loc;
+                    scalar gradT_mag = mag(gradT[celli]);
+
+                    bool shouldCondense = (RH_local > 1.0) && (gradT_mag > 0.5);
+
+                    if (shouldCondense) {
+                        scalar rho_v = p_v / (R_v * T_cell);
+                        scalar rho_v_sat = p_sat_loc / (R_v * T_cell);
+                        scalar delta_rho_v = max(rho_v - rho_v_sat, 0.0);
+
+                        scalar gradFactor = min(gradT_mag / 10.0, 1.0);
+                        scalar condMassRate = min(0.5 * delta_rho_v / dt * gradFactor, maxCondensationRate);
+
+                        condensationRate[celli] = -condMassRate;
+                        condensateMassFlow_wc += condMassRate * mesh.V()[celli];
+                        condActiveCells++;
+                    }
+                }
+                reduce(condensateMassFlow_wc, sumOp<scalar>());
+
+                // === 【全打印】：冷凝诊断输出 (无任何 if 限制) ===
+                scalar maxRH_global = max(RH).value();
+                Info << "[COND-DIAG] Max RH global: " << maxRH_global*100 << "% | Active cells: " << condActiveCells << endl;
+                Info<< "[CONDENSATION] Mass flow = " << condensateMassFlow_wc << " kg/s" << endl;
+
+                // Effective Source Term 生成
+                if (!mesh.foundObject<volScalarField>("effectiveVapourSource")) {
+                    volScalarField* ptr = new volScalarField(IOobject("effectiveVapourSource", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::NO_READ, IOobject::AUTO_WRITE), mesh, zeroMassVolTime);
+                    mesh.objectRegistry::store(ptr);
+                }
+                if (!mesh.foundObject<volScalarField>("effectiveCondensationRate")) {
+                    volScalarField* ptr = new volScalarField(IOobject("effectiveCondensationRate", runTime.timeName(runTime.value(), timePrec), mesh, IOobject::NO_READ, IOobject::AUTO_WRITE), mesh, zeroMassVolTime);
+                    mesh.objectRegistry::store(ptr);
+                }
+                volScalarField& effectiveVapourSource = mesh.lookupObjectRef<volScalarField>("effectiveVapourSource");
+                volScalarField& effectiveCondensationRate = mesh.lookupObjectRef<volScalarField>("effectiveCondensationRate");
+                effectiveCondensationRate = dimensionedScalar("zero", dimMass/dimVolume/dimTime, 0.0);
+
+                forAll(condensationRate, celli) {
+                    if (condensationRate[celli] < -1e-12) {
+                        effectiveCondensationRate[celli] = rhoUpdateRelax * condensationRate[celli];
+                    }
+                }
+
+                // ============================================================ //
+                // MODULE 4.7 ~ 4.10: Aerosol Physics [DISABLED - Reserved for later]
+                // ============================================================ //
+                // [DISABLED] Settling velocity, Turbulent diffusion, Particle physics, Aerosol diameter
+                // Will be implemented when aerosol module is activated.
+
+                                // ============================================================ //
+                // MODULE 4.11: Injection Model (Source Term Calculation)
+                // ============================================================ //
+                const scalar maxSourceCFL_inj = 0.5;
+                const scalar rhoUpdateRelax_inj = 1.0;
+                vapourSource = dimensionedScalar("zero", dimMass/dimVolume/dimTime, 0.0);
+                effectiveVapourSource = dimensionedScalar("zero", dimMass/dimVolume/dimTime, 0.0);
+
+                scalar steamFlowRate = 0.0;
+                if (injectionPhase) {
+                    // Steam flow rate chain (保持您的原样)
+                    if (expTime >= 43.5 && expTime <= 565.2) steamFlowRate = 0.000e+00;
+                    else if (expTime > 565.2 && expTime <= 652.2) steamFlowRate = (4.334e-02 + -2.553e-02 * (1.0 - (expTime - 565.2) / 87.0));
+                    else if (expTime > 652.2 && expTime <= 3391.3) steamFlowRate = 4.334e-02;
+                    else if (expTime > 3391.3 && expTime <= 3521.7) steamFlowRate = (3.242e-02 + 1.092e-02 * (1.0 - (expTime - 3391.3) / 130.4));
+                    else if (expTime > 3521.7 && expTime <= 3608.7) steamFlowRate = (2.184e-02 + 1.058e-02 * (1.0 - (expTime - 3521.7) / 87.0));
+                    else if (expTime > 3608.7 && expTime <= 3695.7) steamFlowRate = (1.075e-02 + 1.109e-02 * (1.0 - (expTime - 3608.7) / 87.0));
+                    else if (expTime > 3695.7 && expTime <= 5956.5) steamFlowRate = 1.075e-02;
+                    else if (expTime > 5956.5 && expTime <= 7695.7) steamFlowRate = 1.075e-02;
+                    else if (expTime > 7695.7 && expTime <= 10087.0) steamFlowRate = 1.075e-02;
+                    else if (expTime > 10087.0 && expTime <= 10304.3) steamFlowRate = (2.167e-02 + -1.092e-02 * (1.0 - (expTime - 10087.0) / 217.4));
+                    else if (expTime > 10304.3 && expTime <= 10565.2) steamFlowRate = (3.242e-02 + -1.075e-02 * (1.0 - (expTime - 10304.3) / 260.9));
+                    else if (expTime > 10565.2 && expTime <= 10739.1) steamFlowRate = (4.334e-02 + -1.092e-02 * (1.0 - (expTime - 10565.2) / 173.9));
+                    else if (expTime > 10739.1 && expTime <= 11000.0) steamFlowRate = (5.409e-02 + -1.075e-02 * (1.0 - (expTime - 10739.1) / 260.9));
+                    else if (expTime > 11000.0 && expTime <= 11043.5) steamFlowRate = (5.896e-02 + -4.871e-03 * (1.0 - (expTime - 11000.0) / 43.5));
+                    else if (expTime > 11043.5 && expTime <= 11173.9) steamFlowRate = (6.484e-02 + -5.879e-03 * (1.0 - (expTime - 11043.5) / 130.4));
+                    else if (expTime > 11173.9 && expTime <= 11260.9) steamFlowRate = (6.971e-02 + -4.871e-03 * (1.0 - (expTime - 11173.9) / 87.0));
+                    else if (expTime > 11260.9 && expTime <= 11391.3) steamFlowRate = (6.500e-02 + 4.703e-03 * (1.0 - (expTime - 11260.9) / 130.4));
+                    else if (expTime > 11391.3 && expTime <= 11695.7) steamFlowRate = (6.164e-02 + 3.359e-03 * (1.0 - (expTime - 11391.3) / 304.3));
+                    else if (expTime > 11695.7 && expTime <= 11826.1) steamFlowRate = (5.862e-02 + 3.024e-03 * (1.0 - (expTime - 11695.7) / 130.4));
+                    else if (expTime > 11826.1 && expTime <= 11869.6) steamFlowRate = (5.560e-02 + 3.023e-03 * (1.0 - (expTime - 11826.1) / 43.5));
+                    else if (expTime > 11869.6 && expTime <= 11913.0) steamFlowRate = (4.703e-02 + 8.567e-03 * (1.0 - (expTime - 11869.6) / 43.5));
+                    else if (expTime > 11913.0 && expTime <= 12000.0) steamFlowRate = (2.570e-02 + 1.092e-02 * (1.0 - (expTime - 11913.0) / 87.0));
+                    else if (expTime > 12000.0 && expTime <= 12087.0) steamFlowRate = (3.645e-02 + -1.075e-02 * (1.0 - (expTime - 12000.0) / 87.0));
+                    else if (expTime > 12087.0 && expTime <= 12130.4) steamFlowRate = (4.350e-02 + -7.055e-03 * (1.0 - (expTime - 12087.0) / 43.5));
+                    else if (expTime > 12130.4 && expTime <= 12217.4) steamFlowRate = (5.224e-02 + -8.734e-03 * (1.0 - (expTime - 12130.4) / 87.0));
+                    else if (expTime > 12217.4 && expTime <= 12260.9) steamFlowRate = (5.577e-02 + -3.528e-03 * (1.0 - (expTime - 12217.4) / 43.5));
+                    else if (expTime > 12260.9 && expTime <= 12478.3) steamFlowRate = (5.828e-02 + -2.519e-03 * (1.0 - (expTime - 12260.9) / 217.4));
+                    else if (expTime > 12478.3 && expTime <= 12521.7) steamFlowRate = (5.190e-02 + 6.383e-03 * (1.0 - (expTime - 12478.3) / 43.5));
+                    else if (expTime > 12521.7 && expTime <= 12695.7) steamFlowRate = (5.828e-02 + -6.383e-03 * (1.0 - (expTime - 12521.7) / 173.9));
+                    else if (expTime > 12695.7 && expTime <= 13043.5) steamFlowRate = (6.517e-02 + -6.887e-03 * (1.0 - (expTime - 12695.7) / 347.8));
+                    else if (expTime > 13043.5 && expTime <= 13391.3) steamFlowRate = (6.349e-02 + 1.680e-03 * (1.0 - (expTime - 13043.5) / 347.8));
+                    else if (expTime > 13391.3 && expTime <= 14000.0) steamFlowRate = 6.349e-02;
+                    else if (expTime > 14000.0 && expTime <= 14304.3) steamFlowRate = (6.551e-02 + -2.016e-03 * (1.0 - (expTime - 14000.0) / 304.3));
+                    else if (expTime > 14304.3 && expTime <= 14478.3) steamFlowRate = (5.963e-02 + 5.879e-03 * (1.0 - (expTime - 14304.3) / 173.9));
+                    else if (expTime > 14478.3 && expTime <= 14652.2) steamFlowRate = (5.157e-02 + 3.528e-03 * (1.0 - (expTime - 14478.3) / 173.9));
+                    else if (expTime > 14652.2 && expTime <= 14869.6) steamFlowRate = (4.737e-02 + 4.199e-03 * (1.0 - (expTime - 14652.2) / 217.4));
+                    else if (expTime > 14869.6 && expTime <= 15043.5) steamFlowRate = (4.602e-02 + 1.344e-03 * (1.0 - (expTime - 14869.6) / 173.9));
+                    else if (expTime > 15043.5 && expTime <= 15260.9) steamFlowRate = (4.787e-02 + -1.848e-03 * (1.0 - (expTime - 15043.5) / 217.4));
+                    else if (expTime > 15260.9 && expTime <= 15434.8) steamFlowRate = (4.384e-02 + 4.031e-03 * (1.0 - (expTime - 15260.9) / 173.9));
+                    else if (expTime > 15434.8 && expTime <= 15826.1) steamFlowRate = (3.594e-02 + 7.895e-03 * (1.0 - (expTime - 15434.8) / 391.3));
+                    else if (expTime > 15826.1 && expTime <= 16434.8) steamFlowRate = (3.057e-02 + 5.375e-03 * (1.0 - (expTime - 15826.1) / 608.7));
+                    else if (expTime > 16434.8 && expTime <= 16826.1) steamFlowRate = (3.242e-02 + -1.848e-03 * (1.0 - (expTime - 16434.8) / 391.3));
+                    else if (expTime > 16826.1 && expTime <= 20260.9) steamFlowRate = 3.242e-02;
+                    else if (expTime > 20260.9 && expTime <= 20304.3) steamFlowRate = (1.109e-02 + 1.058e-02 * (1.0 - (expTime - 20260.9) / 43.5));
+                    else if (expTime > 20304.3 && expTime <= 20347.8) steamFlowRate = (0.000e+00 + 1.109e-02 * (1.0 - (expTime - 20304.3) / 43.5));
+                    else if (expTime > 20347.8 && expTime <= 24956.5) steamFlowRate = 0.000e+00;
+                }
+
+                if (injectionPhase && steamFlowRate > 1e-12) {
+                    scalar sourceIntegral = 0.0;
+                    vector injectionCenter(0, 0, -2.0);
+                    forAll(vapourSource, celli) {
+                        scalar z_local = mesh.C()[celli].z() - injectionCenter.z();
+                        if (z_local > 0 && z_local < 0.3) sourceIntegral += mesh.V()[celli];
+                    }
+                    reduce(sourceIntegral, sumOp<scalar>());
+
+                    if (sourceIntegral > 1e-12) {
+                        forAll(vapourSource, celli) {
+                            scalar z_local = mesh.C()[celli].z() - injectionCenter.z();
+                            if (z_local > 0 && z_local < 0.3) {
+                                scalar massSource = steamFlowRate / sourceIntegral;
+                                vapourSource[celli] = massSource;
+                                effectiveVapourSource[celli] = rhoUpdateRelax_inj * massSource;
+                            }
+                        }
+                    }
+                }
+
+                // === 【全打印】：注入诊断输出 (无任何 if 限制) ===
+                Info<< "[INJECTION] Steam flow = " << steamFlowRate << " kg/s" << endl;
+
+
+                // ============================================================ //
+                // MODULE 4.12: Deposition phase protection [DISABLED]
+                // ============================================================ //
+                // [DISABLED] Will be activated with aerosol module.
+
+                // ============================================================ //
+                // MODULE 4.13 & 4.14: Quantities Diagnostics
+                // ============================================================ //
+                scalar vapourMassTotal = 0.0, systemTotalMass = 0.0;
+                forAll(rho, celli) {
+                    vapourMassTotal += rho[celli] * Yvapour[celli] * mesh.V()[celli];
+                    systemTotalMass += rho[celli] * mesh.V()[celli];
+                }
+                reduce(vapourMassTotal, sumOp<scalar>());
+                reduce(systemTotalMass, sumOp<scalar>());
+                validation_vapourMassTotal = vapourMassTotal;
+
+                                // ============================================================ //
+                // MODULE 4.15: Explicit Source Correction (Stable & Safe)
+                // 【核心修复】：只修改 Y 和 h，让热力学模型自动计算 T 和 rho，杜绝数值崩溃
+                // ============================================================ //
+                basicThermo& thermo = mesh.lookupObjectRef<basicThermo>("physicalProperties");
+                volScalarField& h = thermo.he();
+
+                const scalar L_v = 2.5e6;  // 水的汽化潜热 J/kg
+                const scalar h_inj = 2.8e6; // 注入蒸汽的比焓 J/kg
+
+                // === 1. 保存旧状态，并显式更新 vapour 和 h ===
+                volScalarField Y_old = Yvapour;
+
+                forAll(Yvapour, celli) {
+                    // 使用当前的 rhoRef 计算 delta_Y
+                    scalar rho_cell = max(rhoRef[celli], GLOBAL_MIN_RHO);
+                    scalar totalMassSource = effectiveVapourSource[celli] + effectiveCondensationRate[celli];
+                    scalar delta_Y = (totalMassSource * dt) / rho_cell;
+
+                    scalar Y_new = Y_old[celli] + delta_Y;
+                    // 严格限制 Y 的物理范围
+                    Y_new = max(min(Y_new, 0.99), 0.0);
+                    Yvapour[celli] = Y_new;
+
+                    scalar actual_delta_Y = Y_new - Y_old[celli];
+                    if (actual_delta_Y < -1e-8) {
+                        h[celli] += (-actual_delta_Y) * L_v; // 冷凝放热
+                    } else if (actual_delta_Y > 1e-8) {
+                        h[celli] += actual_delta_Y * h_inj;  // 注入吸热(显热)
+                    }
+                }
+
+                // === 2. 同步边界条件 ===
+                Yvapour.correctBoundaryConditions();
+                h.correctBoundaryConditions();
+
+                // === 3. 热力学修正 (关键！) ===
+                // 让热力学模型基于新的 Y 和 h，以及当前的 p，自动计算新的 T 和 rho。
+                // 这是保证状态方程 (p = rho * R * T) 绝对自洽、不崩溃的唯一方法。
+                thermo.correct();
+
+                // === 4. 更新辅助场 (使用 thermo 刚刚计算出的正确 rho) ===
+                rhoVapour = thermo.rho() * Yvapour;
+
+                // ============================================================ //
+                // 🔑 ENHANCED DIAGNOSTICS (全打印：详细的终端质量/能量监控)
+                // ============================================================ //
+                scalar srcInj = 0.0, srcCond = 0.0;
+                forAll(mesh.V(), celli) {
+                    if (effectiveVapourSource[celli] > 1e-12)
+                        srcInj += effectiveVapourSource[celli] * mesh.V()[celli] * dt;
+                    if (effectiveCondensationRate[celli] < -1e-12)
+                        srcCond += effectiveCondensationRate[celli] * mesh.V()[celli] * dt;
+                }
+                reduce(srcInj, sumOp<scalar>());
+                reduce(srcCond, sumOp<scalar>());
+                scalar srcNet = srcInj + srcCond;
+
+                // 使用 thermo.rho() 进行质量统计，确保与求解器完全一致
+                const volScalarField& current_rho = thermo.rho();
+                scalar M_vap = 0.0, M_air = 0.0;
+                forAll(current_rho, celli) {
+                    M_vap += current_rho[celli] * Yvapour[celli] * mesh.V()[celli];
+                    M_air += current_rho[celli] * (1.0 - Yvapour[celli]) * mesh.V()[celli];
+                }
+                reduce(M_vap, sumOp<scalar>());
+                reduce(M_air, sumOp<scalar>());
+
+                static scalar prevM_vap = -1.0, prevM_air = -1.0;
+                static scalar initM_vap = M_vap, initM_air = M_air;
+                if (prevM_vap < 0) { prevM_vap = M_vap; prevM_air = M_air; }
+
+                scalar deltaM_vap = M_vap - prevM_vap;
+                scalar relAir = mag(initM_air) > 1e-12 ? (M_air - initM_air)/initM_air*100 : 0.0;
+                scalar relVap = mag(initM_vap) > 1e-12 ? (M_vap - initM_vap)/initM_vap*100 : 0.0;
+
+                scalar couplingEff = 1.0;
+                if (mag(srcNet) > 1e-12) {
+                    couplingEff = deltaM_vap / srcNet;
+                    couplingEff = min(max(couplingEff, -5.0), 5.0);
+                }
+
+                // 放宽空气守恒的警告阈值到 0.5%，因为显式算子分裂必然有微小漂移
+                word status = (relAir < 0.5 && couplingEff > 0.5 && couplingEff < 1.5) ? "✓" : "⚠";
+
+                scalar avgP_now = gAverage(mesh.lookupObject<volScalarField>("p"));
+
+                Info << "[4.15-DP] t=" << simTime << "s | "
+                     << "Src: inj=" << srcInj << "kg cond=" << srcCond << "kg | "
+                     << "η=" << couplingEff*100 << "% | ΔM_vap=" << deltaM_vap << "kg | "
+                     << "M_air=" << M_air << "kg (Δ" << relAir << "%) | "
+                     << "M_vap=" << M_vap << "kg (Δ" << relVap << "%) | "
+                     << "P_avg=" << avgP_now/1e6 << "MPa | "
+                     << "ρ_vap∈[" << min(rhoVapour).value() << "," << max(rhoVapour).value() << "]kg/m³ "
+                     << status << endl;
+
+                prevM_vap = M_vap;
+                prevM_air = M_air;
+
+                // ============================================================ //
+                // MODULE 4.16: Aerosol Transport Equation [DISABLED]
+                // ============================================================ //
+                // [DISABLED] Yaerosol PDE solve temporarily disabled. Will be added later.
+
+                // ============================================================ //
+                // MODULE 5.0: CSV Output Modules
+                // ============================================================ //
+                // 5.1 Flow field evaluation
+                {
+                    fileName csvFilePath = runTime.path() / "flowfield_evaluation.csv";
+                    std::ofstream csvFile(csvFilePath.c_str(), (simTime < 0.01) ? std::ios::out : std::ios::app);
+                    if (csvFile.is_open()) {
+                        if (!avgHeaderWritten) {
+                            csvFile << "SimTime(s),ExpTime(s),Phase,Pressure(MPa),Temperature(K),RH(%)" << std::endl;
+                            avgHeaderWritten = true;
+                        }
+                        csvFile << simTime << "," << expTime << ","
+                                << (preHeatingPhase ? "Pre-heating" : (injectionPhase ? "Injection" : "Deposition")) << ","
+                                << avgP/1e6 << "," << avgT << "," << avgRH*100 << std::endl;
+                        csvFile.close();
+                    }
+                }
+
+                // 5.2 & 5.3 Injection & Condensation Summary
+                {
+                    fileName csvFilePath = runTime.path() / "transport_validation.csv";
+                    std::ofstream csvFile(csvFilePath.c_str(), (simTime < 0.01) ? std::ios::out : std::ios::app);
+                    if (csvFile.is_open()) {
+                        if (!wcHeaderWritten) {
+                            csvFile << "SimTime(s),TotalMass(kg),VapourMass(kg),CondFlow(kg/s),InjFlow(kg/s),AvgRH" << std::endl;
+                            wcHeaderWritten = true;
+                        }
+                        csvFile << simTime << "," << systemTotalMass << "," << vapourMassTotal << ","
+                                << condensateMassFlow_wc << "," << steamFlowRate << "," << avgRH << std::endl;
+                        csvFile.close();
+                    }
+                }
+
+                // 5.4 Aerosol statistics [DISABLED]
+                // [DISABLED] Will be activated with aerosol module.
+            }
+
+            Info<< "=== FIELD VALIDATION ===" << endl;
+            if (mesh.foundObject<volScalarField>("rho")) { const volScalarField& f = mesh.lookupObject<volScalarField>("rho"); Info<< "[check] rho: " << min(f).value() << "~" << max(f).value() << " kg/m^3" << endl; }
+            if (mesh.foundObject<volScalarField>("T")) { const volScalarField& f = mesh.lookupObject<volScalarField>("T"); Info<< "[check] T: " << min(f).value() << "~" << max(f).value() << " K" << endl; }
+            if (mesh.foundObject<volScalarField>("vapour")) { const volScalarField& f = mesh.lookupObject<volScalarField>("vapour"); Info<< "[check] vapour: " << min(f).value() << "~" << max(f).value() << endl; }
+
+            return true;
+        #};
+
+        codeEnd
+        #{
+            Info<< "=== SIMULATION STEP COMPLETE ===" << endl;
+        #};
+    }
+}
+// ************************************************************************* //
